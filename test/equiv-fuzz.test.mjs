@@ -969,6 +969,60 @@ test("Audit P2#13, P2#14, P2#15 & Date.constructor: throw-path mutation, RegExp.
   });
 });
 
+test("Audit R2 fixes (#9 commit-to-commit --write-test path, #11 sync-delay throw/Promise timeout, #12 --include-tests Replay)", async () => {
+  await withTempDir(async (dir) => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+
+    // #9 + #12: commit-to-commit --write-test resolves repo path (not deleted temp snapshot) & Replay keeps --include-tests
+    initGitRepo(dir, {
+      "package.json": JSON.stringify({ name: "r2-fix", type: "module" }),
+      "test/util.test.mjs": `export function inc(n) { return (Number(n) || 0) + 1; }\n`,
+    });
+    fs.writeFileSync(path.join(dir, "test/util.test.mjs"), `export function inc(n) { return (Number(n) || 0) + 2; }\n`, "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: dir, stdio: "pipe", windowsHide: true });
+    execFileSync("git", ["commit", "-m", "change"], { cwd: dir, stdio: "pipe", windowsHide: true });
+
+    const outTest = path.join(dir, "generated", "c2c.test.mjs");
+    const cli = spawnSync(
+      process.execPath,
+      [BIN_PATH, "--base", "HEAD~1", "--target", "HEAD", "--include-tests", "--runs", "20", "--seed", "21", "--write-test", outTest],
+      { cwd: dir, env: cleanEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(cli.status, 1);
+    assert.match(cli.stdout, /--include-tests/, "Replay command must preserve --include-tests");
+    const genSrc = fs.readFileSync(outTest, "utf8");
+    assert.match(genSrc, /\.\.\/test\/util\.test\.mjs/, "Commit-to-commit generated test must import repo path, not deleted temp snapshot");
+    const runGen = spawnSync(process.execPath, ["--test", outTest], { cwd: dir, env: cleanEnv, encoding: "utf8", windowsHide: true });
+    assert.equal(runGen.status, 1);
+
+    // #11: sync busy-loop > timeout followed by throw OR resolved Promise must be flagged as timeout-mismatch
+    const a = path.join(dir, "sync.before.mjs");
+    const b = path.join(dir, "sync.after.mjs");
+    fs.writeFileSync(
+      a,
+      `
+      export function slowThrow() { throw new Error("fast"); }
+      export function slowPromise() { return Promise.resolve(1); }
+      `,
+      "utf8"
+    );
+    fs.writeFileSync(
+      b,
+      `
+      function spin(ms) { const end = performance.now() + ms; while (performance.now() < end) {} }
+      export function slowThrow() { spin(60); throw new Error("fast"); }
+      export function slowPromise() { spin(60); return Promise.resolve(1); }
+      `,
+      "utf8"
+    );
+    const tRep = await compareFiles(a, b, { runs: 5, seed: 22, timeoutMs: 20 });
+    const byName = new Map(tRep.files[0].functions.map((f) => [f.name, f]));
+    assert.equal(byName.get("slowThrow").diffKind, "timeout-mismatch");
+    assert.equal(byName.get("slowPromise").diffKind, "timeout-mismatch");
+  });
+});
+
 test("CLI doctor, --help, --version, and error exit codes work cleanly", () => {
   const v = spawnSync(process.execPath, [BIN_PATH, "--version"], { encoding: "utf8", windowsHide: true });
   assert.equal(v.status, 0);

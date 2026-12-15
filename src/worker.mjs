@@ -229,10 +229,19 @@ async function invokeOnce(fn, encodedArgs, checkMutation, timeoutMs) {
   const tStart = performance.now();
   try {
     let ret = fn(...decodedArgs);
-    if (ret && typeof ret.then === "function") {
-      ret = timeoutMs > 0 ? await raceWithTimeout(ret, timeoutMs) : await ret;
-    } else if (timeoutMs > 0 && performance.now() - tStart > timeoutMs) {
+    const syncElapsed = performance.now() - tStart;
+    if (timeoutMs > 0 && syncElapsed > timeoutMs) {
+      if (ret && typeof ret.then === "function") {
+        ret.catch(() => {});
+      }
       return { kind: "timeout", timeoutMs };
+    }
+    if (ret && typeof ret.then === "function") {
+      const remaining = timeoutMs > 0 ? Math.max(1, Math.ceil(timeoutMs - syncElapsed)) : 0;
+      ret = remaining > 0 ? await raceWithTimeout(ret, remaining) : await ret;
+      if (timeoutMs > 0 && performance.now() - tStart > timeoutMs) {
+        return { kind: "timeout", timeoutMs };
+      }
     }
     const out = {
       kind: "return",
@@ -248,6 +257,9 @@ async function invokeOnce(fn, encodedArgs, checkMutation, timeoutMs) {
     }
     if (err instanceof ImpureBlockedError || err?.name === "ImpureBlockedError") {
       return { kind: "impure", detail: err.apiName || err.message };
+    }
+    if (timeoutMs > 0 && performance.now() - tStart > timeoutMs) {
+      return { kind: "timeout", timeoutMs };
     }
     const errObj =
       err instanceof Error

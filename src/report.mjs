@@ -31,6 +31,7 @@ function buildReplayCommand(report, relFile, fnName) {
   if (o.checkMutation === false) parts.push("--no-check-mutation");
   if (o.freezeNondet === false) parts.push("--no-freeze-time");
   if (o.allowImpure) parts.push("--allow-impure");
+  if (o.includeTests) parts.push("--include-tests");
   return parts.join(" ");
 }
 

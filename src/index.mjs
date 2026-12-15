@@ -108,6 +108,7 @@ function extractReportOpts(opts) {
     checkMutation: opts.checkMutation !== false,
     freezeNondet: opts.freezeNondet !== false,
     allowImpure: Boolean(opts.allowImpure),
+    includeTests: Boolean(opts.includeTests),
   };
 }
 
@@ -116,6 +117,7 @@ async function fuzzFilePair({
   baseFileLabel,
   baseAbsPath,
   workAbsPath,
+  reportTargetAbsPath,
   baseCwd,
   workCwd,
   baseSrc,
@@ -124,12 +126,13 @@ async function fuzzFilePair({
   seed,
   opts,
 }) {
+  const effectiveTargetAbs = reportTargetAbsPath || workAbsPath;
   const isTs = /\.(?:m|c)?ts$/i.test(relFile);
   if (isTs && !supportsNativeTypeScript()) {
     return {
       file: relFile,
       baseFile: baseFileLabel || relFile,
-      targetAbsPath: workAbsPath,
+      targetAbsPath: effectiveTargetAbs,
       error: `TypeScript execution requires Node >= 22.6 (current: ${process.version}).`,
       functions: [],
     };
@@ -139,7 +142,7 @@ async function fuzzFilePair({
     return {
       file: relFile,
       baseFile: baseFileLabel || relFile,
-      targetAbsPath: workAbsPath,
+      targetAbsPath: effectiveTargetAbs,
       skippedReason: "CLI entrypoint script skipped by default (pass --file or --allow-impure to include).",
       functions: [],
     };
@@ -158,7 +161,7 @@ async function fuzzFilePair({
         return {
           file: relFile,
           baseFile: baseFileLabel || relFile,
-          targetAbsPath: workAbsPath,
+          targetAbsPath: effectiveTargetAbs,
           skippedReason: `Top-level impure side-effect blocked on import (${err.message}); pass --allow-impure to force.`,
           functions: [],
         };
@@ -166,7 +169,7 @@ async function fuzzFilePair({
       return {
         file: relFile,
         baseFile: baseFileLabel || relFile,
-        targetAbsPath: workAbsPath,
+        targetAbsPath: effectiveTargetAbs,
         error: `Failed to import module: ${err.message.split("\n")[0]}`,
         functions: [],
       };
@@ -199,7 +202,7 @@ async function fuzzFilePair({
     return {
       file: relFile,
       baseFile: baseFileLabel || relFile,
-      targetAbsPath: workAbsPath,
+      targetAbsPath: effectiveTargetAbs,
       purity: checkPurity(workSrc),
       functions: fnResults,
     };
@@ -380,6 +383,7 @@ export async function runGitEquivFuzz(opts = {}) {
         baseFileLabel: basePath,
         baseAbsPath,
         workAbsPath,
+        reportTargetAbsPath: path.join(repoRoot, entry.targetPath),
         baseCwd: baseSnap.dir,
         workCwd: targetSnap ? targetSnap.dir : repoRoot,
         baseSrc,
