@@ -1,0 +1,49 @@
+{
+  "name": "@malsa-dev/equiv-fuzz",
+  "version": "0.1.0",
+  "description": "Zero-config differential refactor fuzzer using git HEAD as a free behavioral equivalence oracle.",
+  "keywords": [
+    "fuzzing",
+    "differential-testing",
+    "refactoring",
+    "git",
+    "equivalence",
+    "coding-agent",
+    "property-testing"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT",
+  "author": "Malsa Dev <contact@malsastudio.kro.kr>",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/malsa-dev/equiv-fuzz#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/malsa-dev/equiv-fuzz.git"
+  },
+  "bugs": {
+    "url": "https://github.com/malsa-dev/equiv-fuzz/issues"
+  },
+  "bin": {
+    "equiv-fuzz": "bin/equiv-fuzz.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "skills/",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "doctor": "node ./bin/equiv-fuzz.mjs doctor"
+  }
+}

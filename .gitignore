@@ -1,0 +1,4 @@
+node_modules/
+.equiv-fuzz/
+*.tgz
+.DS_Store
