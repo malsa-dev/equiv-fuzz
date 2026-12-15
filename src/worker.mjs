@@ -1,8 +1,9 @@
 /**
  * Isolated child-process fuzz worker.
- * Loads a single target module (either BASE or WORK), installs runtime I/O guards
+ * Loads a single target module (either BASE or WORK) inside its own snapshot cwd,
+ * installs runtime I/O guards (including write-mode fs.open/createWriteStream/cp)
  * unless --allow-impure is enabled, freezes Math.random/Date.now deterministically,
- * and executes batches of encoded argument lists over IPC.
+ * and enforces per-call async timeouts in addition to parent batch timeouts.
  */
 import childProcess from "node:child_process";
 import fs from "node:fs";
@@ -31,6 +32,19 @@ class ImpureBlockedError extends Error {
   }
 }
 
+function isWritableOpenFlag(flags) {
+  if (flags === undefined || flags === null) return false;
+  if (typeof flags === "string") {
+    return /[wa+x]/i.test(flags);
+  }
+  if (typeof flags === "number") {
+    const c = fs.constants;
+    const writeMask = (c.O_WRONLY || 1) | (c.O_RDWR || 2) | (c.O_CREAT || 64) | (c.O_TRUNC || 512) | (c.O_APPEND || 1024);
+    return (flags & writeMask) !== 0;
+  }
+  return true;
+}
+
 function installImpureGuards() {
   const block = (apiName) =>
     function blockedImpureCall() {
@@ -39,9 +53,15 @@ function installImpureGuards() {
 
   const fsWriteMethods = [
     "writeFile", "writeFileSync", "appendFile", "appendFileSync",
+    "write", "writeSync", "writev", "writevSync",
+    "createWriteStream",
     "unlink", "unlinkSync", "rm", "rmSync", "rmdir", "rmdirSync",
-    "mkdir", "mkdirSync", "rename", "renameSync", "copyFile", "copyFileSync",
-    "truncate", "truncateSync", "chmod", "chmodSync", "chown", "chownSync",
+    "mkdir", "mkdirSync", "rename", "renameSync",
+    "copyFile", "copyFileSync", "cp", "cpSync",
+    "truncate", "truncateSync", "ftruncate", "ftruncateSync",
+    "utimes", "utimesSync", "futimes", "futimesSync", "lutimes", "lutimesSync",
+    "chmod", "chmodSync", "fchmod", "fchmodSync", "lchmod", "lchmodSync",
+    "chown", "chownSync", "fchown", "fchownSync", "lchown", "lchownSync",
     "symlink", "symlinkSync", "link", "linkSync", "mkdtemp", "mkdtempSync",
   ];
   for (const m of fsWriteMethods) {
@@ -51,6 +71,31 @@ function installImpureGuards() {
     if (typeof fsp[m] === "function") {
       try { fsp[m] = block(`fs.promises.${m}`); } catch {}
     }
+  }
+
+  // Guard fs.open / fs.openSync / fs.promises.open for write/create/truncate/append flags while permitting read-only open
+  if (typeof fs.openSync === "function") {
+    const origOpenSync = fs.openSync.bind(fs);
+    fs.openSync = function guardedOpenSync(p, flags, mode) {
+      if (isWritableOpenFlag(flags)) throw new ImpureBlockedError(`fs.openSync(${String(flags)})`);
+      return origOpenSync(p, flags, mode);
+    };
+  }
+  if (typeof fs.open === "function") {
+    const origOpen = fs.open.bind(fs);
+    fs.open = function guardedOpen(p, flags, ...rest) {
+      if (typeof flags !== "function" && isWritableOpenFlag(flags)) {
+        throw new ImpureBlockedError(`fs.open(${String(flags)})`);
+      }
+      return origOpen(p, flags, ...rest);
+    };
+  }
+  if (typeof fsp.open === "function") {
+    const origFspOpen = fsp.open.bind(fsp);
+    fsp.open = async function guardedFspOpen(p, flags, mode) {
+      if (isWritableOpenFlag(flags)) throw new ImpureBlockedError(`fs.promises.open(${String(flags)})`);
+      return origFspOpen(p, flags, mode);
+    };
   }
 
   const cpMethods = ["exec", "execSync", "execFile", "execFileSync", "spawn", "spawnSync", "fork"];
@@ -101,8 +146,14 @@ function installDeterministicEnv() {
     if (!(this instanceof FrozenDate)) {
       return new RealDate(FIXED_NOW_MS).toString();
     }
-    if (args.length === 0) return new RealDate(FIXED_NOW_MS);
-    return new RealDate(...args);
+    const d = args.length === 0 ? new RealDate(FIXED_NOW_MS) : new RealDate(...args);
+    Object.defineProperty(d, "constructor", {
+      value: FrozenDate,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    return d;
   }
   FrozenDate.prototype = RealDate.prototype;
   FrozenDate.now = () => FIXED_NOW_MS;
@@ -120,12 +171,12 @@ if (FREEZE_NONDET) {
 }
 
 let loadedMod = null;
+const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 function resolveExport(mod, fnName) {
   if (!mod) return null;
   if (fnName === "default") {
-    if (typeof mod.default === "function") return mod.default;
-    return null;
+    return typeof mod.default === "function" ? mod.default : null;
   }
   if (typeof mod[fnName] === "function") return mod[fnName];
   if (mod.default && typeof mod.default === "object" && typeof mod.default[fnName] === "function") {
@@ -138,23 +189,50 @@ function listExportedFunctionNames(mod) {
   const names = new Set();
   if (!mod) return [];
   for (const [k, v] of Object.entries(mod)) {
+    if (k === "module.exports") continue;
+    if (k !== "default" && !IDENT_RE.test(k)) continue;
     if (typeof v === "function") names.add(k);
   }
   if (mod.default && typeof mod.default === "object") {
     for (const [k, v] of Object.entries(mod.default)) {
+      if (k === "module.exports" || !IDENT_RE.test(k)) continue;
       if (typeof v === "function") names.add(k);
     }
   }
   return [...names];
 }
 
-async function invokeOnce(fn, encodedArgs, checkMutation) {
+function isGeneratorFn(fn) {
+  const cn = fn?.constructor?.name;
+  return cn === "GeneratorFunction" || cn === "AsyncGeneratorFunction";
+}
+
+function raceWithTimeout(promise, timeoutMs) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Call exceeded per-call timeout (${timeoutMs}ms)`);
+      err.code = "PER_CALL_TIMEOUT";
+      reject(err);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+async function invokeOnce(fn, encodedArgs, checkMutation, timeoutMs) {
+  if (isGeneratorFn(fn)) {
+    return { kind: "unsupported", detail: `generator function (${fn.constructor.name})` };
+  }
   if (FREEZE_NONDET) resetDeterministicEnv();
   const decodedArgs = encodedArgs.map((a) => decodeValue(a));
+  const tStart = performance.now();
   try {
     let ret = fn(...decodedArgs);
     if (ret && typeof ret.then === "function") {
-      ret = await ret;
+      ret = timeoutMs > 0 ? await raceWithTimeout(ret, timeoutMs) : await ret;
+    } else if (timeoutMs > 0 && performance.now() - tStart > timeoutMs) {
+      return { kind: "timeout", timeoutMs };
     }
     const out = {
       kind: "return",
@@ -165,14 +243,25 @@ async function invokeOnce(fn, encodedArgs, checkMutation) {
     }
     return out;
   } catch (err) {
+    if (err?.code === "PER_CALL_TIMEOUT") {
+      return { kind: "timeout", timeoutMs };
+    }
     if (err instanceof ImpureBlockedError || err?.name === "ImpureBlockedError") {
       return { kind: "impure", detail: err.apiName || err.message };
     }
     const errObj =
       err instanceof Error
-        ? { name: err.name || "Error", message: String(err.message ?? "") }
-        : { name: typeof err, message: String(err) };
-    return { kind: "throw", error: errObj };
+        ? {
+            ctor: err.constructor?.name || err.name || "Error",
+            name: err.name || "Error",
+            message: String(err.message ?? ""),
+          }
+        : { ctor: typeof err, name: typeof err, message: String(err) };
+    const out = { kind: "throw", error: errObj };
+    if (checkMutation) {
+      out.argsAfter = encodeValue(decodedArgs);
+    }
+    return out;
   }
 }
 
@@ -206,7 +295,7 @@ process.on("message", async (msg) => {
       process.send({ id, ok: false, message: `Exported function '${msg.fnName}' not found` });
       return;
     }
-    const result = await invokeOnce(fn, msg.encodedArgs, msg.checkMutation);
+    const result = await invokeOnce(fn, msg.encodedArgs, msg.checkMutation, msg.timeoutMs || 0);
     process.send({ id, ok: true, result });
     return;
   }
@@ -219,9 +308,9 @@ process.on("message", async (msg) => {
     }
     const results = [];
     for (const encodedArgs of msg.encodedArgLists) {
-      const r = await invokeOnce(fn, encodedArgs, msg.checkMutation);
+      const r = await invokeOnce(fn, encodedArgs, msg.checkMutation, msg.timeoutMs || 0);
       results.push(r);
-      if (r.kind === "impure") break;
+      if (r.kind === "impure" || r.kind === "unsupported") break;
     }
     process.send({ id, ok: true, results });
     return;

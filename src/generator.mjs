@@ -336,9 +336,13 @@ export function buildFuzzPlan(fnMeta, minedSeeds, totalRuns, rng) {
     return true;
   }
 
-  // Zero-arg function: still run once (plus a couple probes)
+  // Zero-arg function: run zero-arg call plus any mined test seeds (and a few probe args)
   if (arity === 0) {
     pushRawArgs([]);
+    for (const s of minedSeeds || []) {
+      if (plan.length >= totalRuns) break;
+      pushRawArgs(s);
+    }
     return plan;
   }
 

@@ -595,6 +595,380 @@ test("CLI --ignore-neg-zero, --strict-errors, list --json, and deterministic --s
   });
 });
 
+// ---------- 6. Round 1 Audit Regression Suite (All 15 P1/P2 findings + bonus) ----------
+
+test("Audit P1#1: blocks fs.openSync('w') and fs.createWriteStream without truncating files", async () => {
+  await withTempDir(async (dir) => {
+    const target = path.join(dir, "precious.txt");
+    fs.writeFileSync(target, "ok", "utf8");
+    const a = path.join(dir, "open.before.mjs");
+    const b = path.join(dir, "open.after.mjs");
+    const src = `
+      import fs from "node:fs";
+      export function viaOpen(x) { const fd = fs.openSync(${JSON.stringify(target)}, "w"); fs.closeSync(fd); return x; }
+      export function viaStream(x) { const s = fs.createWriteStream(${JSON.stringify(target)}); s.end("x"); return x; }
+      export function viaReadOnly() { const fd = fs.openSync(${JSON.stringify(target)}, "r"); fs.closeSync(fd); return fs.readFileSync(${JSON.stringify(target)}, "utf8"); }
+    `;
+    fs.writeFileSync(a, src, "utf8");
+    fs.writeFileSync(b, src, "utf8");
+
+    const rep = await compareFiles(a, b, { runs: 20, seed: 11 });
+    const byName = new Map(rep.files[0].functions.map((f) => [f.name, f]));
+    assert.equal(fs.readFileSync(target, "utf8"), "ok", "Existing file must remain intact (2 bytes)");
+    assert.equal(byName.get("viaOpen").status, "skipped_impure");
+    assert.equal(byName.get("viaStream").status, "skipped_impure");
+    assert.equal(byName.get("viaReadOnly").status, "equivalent");
+  });
+});
+
+test("Audit P1#2 + rename: handles non-ASCII Korean filenames under core.quotePath=true and renamed files", async () => {
+  await withTempDir(async (dir) => {
+    initGitRepo(dir, {
+      "package.json": JSON.stringify({ name: "i18n", type: "module" }),
+      "한 글.mjs": `export function greet(x) { return "a:" + String(x); }\n`,
+      "old_mod.mjs": [
+        "export function helperA(x) { return Number(x) || 0; }",
+        "export function helperB(x) { return String(x ?? ''); }",
+        "export function helperC(x) { return Boolean(x); }",
+        "export function keep(n) { return helperA(n) + 1; }",
+      ].join("\n") + "\n",
+    });
+    execFileSync("git", ["config", "core.quotePath", "true"], { cwd: dir, stdio: "pipe", windowsHide: true });
+
+    fs.writeFileSync(path.join(dir, "한 글.mjs"), `export function greet(x) { return "b:" + String(x); }\n`, "utf8");
+    fs.unlinkSync(path.join(dir, "old_mod.mjs"));
+    fs.writeFileSync(
+      path.join(dir, "new_mod.mjs"),
+      [
+        "export function helperA(x) { return Number(x) || 0; }",
+        "export function helperB(x) { return String(x ?? ''); }",
+        "export function helperC(x) { return Boolean(x); }",
+        "export function keep(n) { return helperA(n) + 2; }",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    execFileSync("git", ["add", "old_mod.mjs", "new_mod.mjs"], { cwd: dir, stdio: "pipe", windowsHide: true });
+
+    const rep = await runGitEquivFuzz({ cwd: dir, runs: 50, seed: 12 });
+    const byFile = new Map(rep.files.map((f) => [f.file, f]));
+    assert.ok(byFile.has("한 글.mjs"), "Korean filename must not be dropped");
+    assert.equal(byFile.get("한 글.mjs").functions[0].status, "divergent");
+    assert.ok(byFile.has("new_mod.mjs"), "Renamed file must be tracked and compared against basePath");
+    assert.equal(byFile.get("new_mod.mjs").functions.find((f) => f.name === "keep").status, "divergent");
+  });
+});
+
+test("Audit P1#3: isolates worker cwd and remaps workspace symlinks to HEAD snapshot", async () => {
+  await withTempDir(async (dir) => {
+    initGitRepo(dir, {
+      ".gitignore": "node_modules/\n",
+      "package.json": JSON.stringify({ name: "ws-root", type: "module" }),
+      "data.json": JSON.stringify({ tag: "head-v1" }),
+      "packages/wslib/package.json": JSON.stringify({ name: "wslib", type: "module", main: "index.mjs" }),
+      "packages/wslib/index.mjs": `export const VER = "v1";\n`,
+      "src/reader.mjs": `
+        import fs from "node:fs";
+        import { VER } from "wslib";
+        export function readLocal() { return JSON.parse(fs.readFileSync("./data.json", "utf8")).tag + ":" + VER; }
+      `,
+    });
+    fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+    fs.symlinkSync(
+      path.join(dir, "packages", "wslib"),
+      path.join(dir, "node_modules", "wslib"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
+
+    // Mutate data.json, workspace package, and touch reader.mjs
+    fs.writeFileSync(path.join(dir, "data.json"), JSON.stringify({ tag: "work-v2" }), "utf8");
+    fs.writeFileSync(path.join(dir, "packages/wslib/index.mjs"), `export const VER = "v2";\n`, "utf8");
+    fs.appendFileSync(path.join(dir, "src/reader.mjs"), "\n// touched\n", "utf8");
+
+    const rep = await runGitEquivFuzz({ cwd: dir, fileFilters: ["src/reader.mjs"], runs: 10, seed: 13 });
+    assert.equal(rep.summary.divergent, 1);
+    const fn = rep.files[0].functions[0];
+    assert.equal(fn.baseOut.value.v, "head-v1:v1");
+    assert.equal(fn.workOut.value.v, "work-v2:v2");
+
+    // Clean unlink junction before dir cleanup
+    try { fs.unlinkSync(path.join(dir, "node_modules", "wslib")); } catch {}
+  });
+});
+
+test("Audit P1#4 & P1#5: detects differences past preview caps (elem #257, char #4097) and Float TypedArray special values", async () => {
+  await withTempDir(async (dir) => {
+    const a = path.join(dir, "big.before.mjs");
+    const b = path.join(dir, "big.after.mjs");
+    fs.writeFileSync(
+      a,
+      `
+      export function bigArr() { const x = new Array(300).fill(0); return x; }
+      export function bigStr() { return "a".repeat(5000); }
+      export function f64Zero() { return new Float64Array([-0]); }
+      export function f32Special() { return new Float32Array([NaN]); }
+      `,
+      "utf8"
+    );
+    fs.writeFileSync(
+      b,
+      `
+      export function bigArr() { const x = new Array(300).fill(0); x[256] = 1; return x; }
+      export function bigStr() { return "a".repeat(4096) + "b" + "a".repeat(903); }
+      export function f64Zero() { return new Float64Array([0]); }
+      export function f32Special() { return new Float32Array([Infinity]); }
+      `,
+      "utf8"
+    );
+
+    const rep = await compareFiles(a, b, { runs: 10, seed: 14 });
+    const byName = new Map(rep.files[0].functions.map((f) => [f.name, f]));
+    assert.equal(byName.get("bigArr").status, "divergent");
+    assert.equal(byName.get("bigStr").status, "divergent");
+    assert.equal(byName.get("f64Zero").status, "divergent");
+    assert.equal(byName.get("f32Special").status, "divergent");
+  });
+});
+
+test("Audit P1#6: detects parameter removal regression f(x) -> f()", async () => {
+  await withTempDir(async (dir) => {
+    const a = path.join(dir, "arity.before.mjs");
+    const b = path.join(dir, "arity.after.mjs");
+    fs.writeFileSync(a, `export function f(x) { return x ?? 0; }\n`, "utf8");
+    fs.writeFileSync(b, `export function f() { return 0; }\n`, "utf8");
+
+    const rep = await compareFiles(a, b, { runs: 50, seed: 15 });
+    assert.equal(rep.summary.divergent, 1);
+  });
+});
+
+test("Audit P1#7 & P1#8: generated tests isolate timeouts and accurately verify mutation, strict errors, Set order, TypedArray, and sparse arrays", async () => {
+  await withTempDir(async (dir) => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+
+    const before = path.join(dir, "cases.before.mjs");
+    const target = path.join(dir, "cases.target.mjs");
+    const goodSrc = `
+      export function hangOnNeg(n) { return typeof n === "number" && n < 0 ? 0 : 1; }
+      export function setOrder() { return new Set([1, 2]); }
+      export function f64NegZero() { return new Float64Array([-0]); }
+      export function sparse() { const a = new Array(2); a[1] = 1; return a; }
+      export function mutCopy(arr) { return Array.isArray(arr) ? [...arr].sort((a, b) => a - b) : []; }
+      export function strictMsg(x) { if (x === 0) throw new RangeError("old msg"); return x; }
+    `;
+    const badSrc = `
+      export function hangOnNeg(n) { if (typeof n === "number" && n < 0) { while (true) {} } return 1; }
+      export function setOrder() { return new Set([2, 1]); }
+      export function f64NegZero() { return new Float64Array([0]); }
+      export function sparse() { return [undefined, 1]; }
+      export function mutCopy(arr) { return Array.isArray(arr) ? arr.sort((a, b) => a - b) : []; }
+      export function strictMsg(x) { if (x === 0) throw new RangeError("new msg"); return x; }
+    `;
+    fs.writeFileSync(before, goodSrc, "utf8");
+    fs.writeFileSync(target, badSrc, "utf8");
+
+    const outTest = path.join(dir, "sub", "audit-reg.test.mjs");
+    const cli = spawnSync(
+      process.execPath,
+      [BIN_PATH, "compare", before, target, "--runs", "80", "--seed", "16", "--timeout", "60", "--strict-errors", "--write-test", outTest],
+      { cwd: dir, env: cleanEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(cli.status, 1);
+    assert.equal(fs.existsSync(outTest), true);
+
+    // Against buggy target: must exit 1 quickly (no hang!) and all 6 tests fail
+    const runBad = spawnSync(process.execPath, ["--test", outTest], {
+      cwd: dir,
+      env: cleanEnv,
+      encoding: "utf8",
+      timeout: 8000,
+      windowsHide: true,
+    });
+    assert.equal(runBad.status, 1, `Buggy target must fail generated tests\n${runBad.stdout}\n${runBad.stderr}`);
+    assert.match(runBad.stdout, /fail 6/);
+
+    // Swap target back to goodSrc: all 6 generated tests must PASS
+    fs.writeFileSync(target, goodSrc, "utf8");
+    const runGood = spawnSync(process.execPath, ["--test", outTest], {
+      cwd: dir,
+      env: cleanEnv,
+      encoding: "utf8",
+      timeout: 8000,
+      windowsHide: true,
+    });
+    assert.equal(runGood.status, 0, `Good target must pass all 6 generated tests\n${runGood.stdout}\n${runGood.stderr}`);
+    assert.match(runGood.stdout, /pass 6/);
+  });
+});
+
+test("Audit P2#9: CJS default & object exports avoid duplicate module.exports and run cleanly in generated tests", async () => {
+  await withTempDir(async (dir) => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+
+    const a = path.join(dir, "fn.before.cjs");
+    const b = path.join(dir, "fn.after.cjs");
+    fs.writeFileSync(a, `module.exports = function inc(n) { return (Number(n) || 0) + 1; };\n`, "utf8");
+    fs.writeFileSync(b, `module.exports = function inc(n) { return (Number(n) || 0) + 2; };\n`, "utf8");
+
+    const outTest = path.join(dir, "nested", "cjs-fn.test.mjs");
+    const cli = spawnSync(
+      process.execPath,
+      [BIN_PATH, "compare", a, b, "--runs", "30", "--seed", "17", "--write-test", outTest, "--json"],
+      { cwd: dir, env: cleanEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(cli.status, 1);
+    const parsed = JSON.parse(cli.stdout);
+    assert.deepStrictEqual(parsed.files[0].functions.map((f) => f.name), ["default"]);
+
+    const runGen = spawnSync(process.execPath, ["--test", outTest], { cwd: dir, env: cleanEnv, encoding: "utf8", windowsHide: true });
+    assert.equal(runGen.status, 1);
+
+    // Object CJS export
+    const oa = path.join(dir, "obj.before.cjs");
+    const ob = path.join(dir, "obj.after.cjs");
+    fs.writeFileSync(oa, `module.exports = { addOne(n) { return (Number(n) || 0) + 1; } };\n`, "utf8");
+    fs.writeFileSync(ob, `module.exports = { addOne(n) { return (Number(n) || 0) + 2; } };\n`, "utf8");
+    const outObjTest = path.join(dir, "nested", "cjs-obj.test.mjs");
+    const cliObj = spawnSync(
+      process.execPath,
+      [BIN_PATH, "compare", oa, ob, "--runs", "30", "--seed", "17", "--write-test", outObjTest],
+      { cwd: dir, env: cleanEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(cliObj.status, 1);
+    const runObj = spawnSync(process.execPath, ["--test", outObjTest], { cwd: dir, env: cleanEnv, encoding: "utf8", windowsHide: true });
+    assert.equal(runObj.status, 1);
+  });
+});
+
+test("Audit P2#10: strict CLI option validation rejects missing values, flag-as-value, and partial numeric tokens", async () => {
+  await withTempDir((dir) => {
+    const cases = [
+      ["--base"],
+      ["--target"],
+      ["--seed"],
+      ["--write-test"],
+      ["--write-test", "--json"],
+      ["--runs", "2foo"],
+      ["--timeout", "50ms"],
+      ["--float-eps", "0.1abc"],
+    ];
+    for (const argv of cases) {
+      const res = spawnSync(process.execPath, [BIN_PATH, ...argv], { cwd: dir, encoding: "utf8", windowsHide: true });
+      assert.equal(res.status, 2, `Expected exit 2 for args ${JSON.stringify(argv)}, got ${res.status}`);
+    }
+    assert.equal(fs.existsSync(path.join(dir, "--json")), false, "--write-test --json must never create a file named --json");
+  });
+});
+
+test("Audit P2#11: enforces per-call async timeout even inside a batch", async () => {
+  await withTempDir(async (dir) => {
+    const a = path.join(dir, "slow.before.mjs");
+    const b = path.join(dir, "slow.after.mjs");
+    fs.writeFileSync(a, `export async function waitOne(x) { return x; }\n`, "utf8");
+    fs.writeFileSync(b, `export async function waitOne(x) { await new Promise((r) => setTimeout(r, 110)); return x; }\n`, "utf8");
+
+    const rep = await compareFiles(a, b, { runs: 10, seed: 18, timeoutMs: 30 });
+    assert.equal(rep.summary.divergent, 1);
+    assert.equal(rep.files[0].functions[0].diffKind, "timeout-mismatch");
+  });
+});
+
+test("Audit P2#12: Replay command with --fn reproduces the exact failure on non-first functions", async () => {
+  await withTempDir(async (dir) => {
+    const a = path.join(dir, "multi.before.mjs");
+    const b = path.join(dir, "multi.after.mjs");
+    fs.writeFileSync(
+      a,
+      `
+      export function firstFn(x) { return x; }
+      export function secondFn(n) { return typeof n === "number" && n > 50 ? 1 : 0; }
+      `,
+      "utf8"
+    );
+    fs.writeFileSync(
+      b,
+      `
+      export function firstFn(x) { return x; }
+      export function secondFn(n) { return typeof n === "number" && n > 500 ? 1 : 0; }
+      `,
+      "utf8"
+    );
+
+    const full = await compareFiles(a, b, { runs: 200, seed: 42 });
+    const fullSecond = full.files[0].functions.find((f) => f.name === "secondFn");
+    assert.equal(fullSecond.status, "divergent");
+
+    const replay = await compareFiles(a, b, { runs: 200, seed: 42, fnFilters: ["secondFn"] });
+    const replaySecond = replay.files[0].functions[0];
+    assert.equal(replaySecond.status, "divergent");
+    assert.deepStrictEqual(replaySecond.minimalArgs, fullSecond.minimalArgs);
+  });
+});
+
+test("Audit P2#13, P2#14, P2#15 & Date.constructor: throw-path mutation, RegExp.lastIndex, ArrayBuffer, custom Error class, generator skip, comment-safe seeds, shrink diffKind preservation", async () => {
+  await withTempDir(async (dir) => {
+    // Comment-safe seed mining
+    fs.writeFileSync(
+      path.join(dir, "fake.test.mjs"),
+      `// targetFn("from-comment")\nconst s = "targetFn('from-string')";\ntargetFn("real-seed");\n`,
+      "utf8"
+    );
+    assert.deepStrictEqual(mineTestSeeds(dir, ["targetFn"]).get("targetFn"), [["real-seed"]]);
+
+    // P2#13 + P2#14 + Date.constructor
+    const a = path.join(dir, "edge.before.mjs");
+    const b = path.join(dir, "edge.after.mjs");
+    fs.writeFileSync(
+      a,
+      `
+      class CustomErrA extends Error {}
+      export function mutThrow(arr) { if (Array.isArray(arr) && arr.length > 0) { throw new Error("boom"); } return 0; }
+      export function reState() { const r = /a/g; r.lastIndex = 1; return r; }
+      export function rawBuf() { return new Uint8Array([1, 2, 3]).buffer; }
+      export function customErr() { throw new CustomErrA("x"); }
+      export function* genFn() { yield 1; }
+      export function dateCtor() { return new Date().constructor === Date; }
+      `,
+      "utf8"
+    );
+    fs.writeFileSync(
+      b,
+      `
+      class CustomErrB extends Error {}
+      export function mutThrow(arr) { if (Array.isArray(arr) && arr.length > 0) { arr.push(99); throw new Error("boom"); } return 0; }
+      export function reState() { const r = /a/g; r.lastIndex = 3; return r; }
+      export function rawBuf() { return new Uint8Array([1, 9, 3]).buffer; }
+      export function customErr() { throw new CustomErrB("x"); }
+      export function* genFn() { yield 2; }
+      export function dateCtor() { return new Date().constructor === Date; }
+      `,
+      "utf8"
+    );
+
+    const rep = await compareFiles(a, b, { runs: 40, seed: 19 });
+    const byName = new Map(rep.files[0].functions.map((f) => [f.name, f]));
+    assert.equal(byName.get("mutThrow").status, "divergent");
+    assert.equal(byName.get("mutThrow").diffKind, "arg-mutation-mismatch");
+    assert.equal(byName.get("reState").status, "divergent");
+    assert.equal(byName.get("rawBuf").status, "divergent");
+    assert.equal(byName.get("customErr").status, "divergent");
+    assert.equal(byName.get("customErr").diffKind, "error-type-mismatch");
+    assert.equal(byName.get("genFn").status, "skipped_unsupported");
+    assert.equal(byName.get("dateCtor").status, "equivalent");
+
+    // P2#15: shrinker preserves original diffKind and minArity
+    const sa = path.join(dir, "shrink.before.mjs");
+    const sb = path.join(dir, "shrink.after.mjs");
+    fs.writeFileSync(sa, `export function pair(a, b) { if (b === undefined) throw new TypeError("b req"); return String(a) + ":" + String(b); }\n`, "utf8");
+    fs.writeFileSync(sb, `export function pair(a, b) { if (b === undefined) return "ok"; return String(a) + "-" + String(b); }\n`, "utf8");
+    const sRep = await compareFiles(sa, sb, { runs: 40, seed: 20 });
+    const sFn = sRep.files[0].functions[0];
+    assert.equal(sFn.diffKind, "value-mismatch", "Shrinker must not drop required arg and morph value-mismatch into return-vs-throw");
+    assert.equal(sFn.minimalArgs.length, 2);
+  });
+});
+
 test("CLI doctor, --help, --version, and error exit codes work cleanly", () => {
   const v = spawnSync(process.execPath, [BIN_PATH, "--version"], { encoding: "utf8", windowsHide: true });
   assert.equal(v.status, 0);

@@ -638,14 +638,15 @@ export function mineTestSeeds(repoRoot, fnNames) {
     } catch {
       continue;
     }
+    const maskedContent = maskSource(content);
     callRe.lastIndex = 0;
     let m;
-    while ((m = callRe.exec(content)) !== null) {
+    while ((m = callRe.exec(maskedContent)) !== null) {
       const fnName = m[1];
       const bucket = seedMap.get(fnName);
       if (!bucket || bucket.length >= 40) continue;
       // Skip declaration sites like `function fnName(`
-      const before = content.slice(Math.max(0, m.index - 20), m.index);
+      const before = maskedContent.slice(Math.max(0, m.index - 20), m.index);
       if (/\bfunction\s+$/.test(before)) continue;
       const openIdx = m.index + m[0].length - 1;
       const closeIdx = findMatchingParen(content, openIdx);

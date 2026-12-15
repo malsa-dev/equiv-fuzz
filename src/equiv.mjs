@@ -1,11 +1,117 @@
+import crypto from "node:crypto";
+
 /**
  * Lossless tagged value encoding, deep equivalence comparison, and JS literal formatting.
- * Preserves -0, NaN, Infinity, undefined, BigInt, Map, Set, Date, RegExp, TypedArrays,
- * sparse arrays, Error types, and cyclic graphs across process boundaries.
+ * Preserves -0, NaN, Infinity, undefined, BigInt, Map, Set, Date, RegExp (+lastIndex),
+ * ArrayBuffer, TypedArrays (with special float tokens), sparse arrays, custom Error classes,
+ * cyclic graphs, and full SHA-256 content digests when values exceed inline preview caps.
  */
 
 const MAX_DEPTH = 16;
 const MAX_ITEMS = 256;
+const MAX_STR_PREVIEW = 4096;
+
+function sha256(str) {
+  return crypto.createHash("sha256").update(str).digest("hex");
+}
+
+function encodeNumToken(val) {
+  if (Number.isNaN(val)) return "NaN";
+  if (Object.is(val, -0)) return "-0";
+  if (val === Infinity) return "Infinity";
+  if (val === -Infinity) return "-Infinity";
+  return val;
+}
+
+function hashValueInto(hasher, val, seen = new WeakMap(), depth = 0, idBox = { next: 1 }) {
+  if (val === undefined) { hasher.update("U;"); return; }
+  if (val === null) { hasher.update("N;"); return; }
+  const typ = typeof val;
+  if (typ === "boolean") { hasher.update(`B:${val};`); return; }
+  if (typ === "string") { hasher.update(`S:${val.length}:`); hasher.update(val); hasher.update(";"); return; }
+  if (typ === "number") { hasher.update(`D:${encodeNumToken(val)};`); return; }
+  if (typ === "bigint") { hasher.update(`I:${val.toString()};`); return; }
+  if (typ === "symbol") { hasher.update(`Y:${String(val)};`); return; }
+  if (typ === "function") { hasher.update(`F:${val.name || ""};`); return; }
+  if (depth >= 32) { hasher.update("MAXDEPTH;"); return; }
+  if (seen.has(val)) { hasher.update(`REF:${seen.get(val)};`); return; }
+  const id = idBox.next++;
+  seen.set(val, id);
+
+  if (val instanceof Date) {
+    const t = val.getTime();
+    hasher.update(`DATE:${Number.isNaN(t) ? "NaN" : t};`);
+    return;
+  }
+  if (val instanceof RegExp) {
+    hasher.update(`RE:${val.source}/${val.flags}@${val.lastIndex};`);
+    return;
+  }
+  if (val instanceof Error) {
+    hasher.update(`ERR:${val.constructor?.name || "Error"}:${val.name}:${String(val.message ?? "")};`);
+    return;
+  }
+  if (val instanceof ArrayBuffer) {
+    hasher.update(`AB:${val.byteLength}:`);
+    hasher.update(Buffer.from(val));
+    hasher.update(";");
+    return;
+  }
+  if (ArrayBuffer.isView(val)) {
+    const len = val.length ?? val.byteLength;
+    hasher.update(`TA:${val.constructor?.name || "TypedArray"}:${len}:`);
+    if (val instanceof DataView) {
+      hasher.update(Buffer.from(val.buffer, val.byteOffset, val.byteLength));
+    } else if (val instanceof Float32Array || val instanceof Float64Array) {
+      for (let i = 0; i < len; i++) hasher.update(`${encodeNumToken(val[i])},`);
+    } else {
+      hasher.update(Buffer.from(val.buffer, val.byteOffset, val.byteLength));
+    }
+    hasher.update(";");
+    return;
+  }
+  if (val instanceof Map) {
+    hasher.update(`MAP:${val.size}[`);
+    for (const [k, v] of val.entries()) {
+      hashValueInto(hasher, k, seen, depth + 1, idBox);
+      hashValueInto(hasher, v, seen, depth + 1, idBox);
+    }
+    hasher.update("];");
+    return;
+  }
+  if (val instanceof Set) {
+    hasher.update(`SET:${val.size}[`);
+    for (const v of val.values()) {
+      hashValueInto(hasher, v, seen, depth + 1, idBox);
+    }
+    hasher.update("];");
+    return;
+  }
+  if (Array.isArray(val)) {
+    hasher.update(`ARR:${val.length}[`);
+    for (let i = 0; i < val.length; i++) {
+      if (!(i in val)) hasher.update("HOLE;");
+      else hashValueInto(hasher, val[i], seen, depth + 1, idBox);
+    }
+    hasher.update("];");
+    return;
+  }
+  const proto = Object.getPrototypeOf(val);
+  const tagName = proto === null ? "null-proto" : proto === Object.prototype ? "Object" : val.constructor?.name || "Object";
+  const keys = Object.keys(val).sort();
+  hasher.update(`OBJ:${tagName}:${keys.length}{`);
+  for (const k of keys) {
+    hasher.update(`K:${k.length}:${k}=`);
+    hashValueInto(hasher, val[k], seen, depth + 1, idBox);
+  }
+  hasher.update("};");
+}
+
+function digestValue(val) {
+  const h = crypto.createHash("sha256");
+  hashValueInto(h, val);
+  return h.digest("hex");
+}
 
 export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next: 1 }) {
   if (val === undefined) return { $t: "undef" };
@@ -13,22 +119,18 @@ export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next
   const typ = typeof val;
   if (typ === "boolean") return { $t: "bool", v: val };
   if (typ === "string") {
-    return val.length > 4096
-      ? { $t: "str", v: val.slice(0, 4096), len: val.length, trunc: true }
+    return val.length > MAX_STR_PREVIEW
+      ? { $t: "str", v: val.slice(0, MAX_STR_PREVIEW), len: val.length, trunc: true, hash: sha256(val) }
       : { $t: "str", v: val };
   }
   if (typ === "number") {
-    if (Number.isNaN(val)) return { $t: "num", v: "NaN" };
-    if (Object.is(val, -0)) return { $t: "num", v: "-0" };
-    if (val === Infinity) return { $t: "num", v: "Infinity" };
-    if (val === -Infinity) return { $t: "num", v: "-Infinity" };
-    return { $t: "num", v: val };
+    return { $t: "num", v: encodeNumToken(val) };
   }
   if (typ === "bigint") return { $t: "bigint", v: val.toString() };
   if (typ === "symbol") return { $t: "sym", v: String(val) };
   if (typ === "function") return { $t: "fn", name: val.name || "" };
 
-  if (depth >= MAX_DEPTH) return { $t: "depth" };
+  if (depth >= MAX_DEPTH) return { $t: "depth", hash: digestValue(val) };
   if (seen.has(val)) return { $t: "ref", id: seen.get(val) };
   const myId = idBox.next++;
   seen.set(val, myId);
@@ -38,10 +140,23 @@ export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next
     return { $t: "date", v: Number.isNaN(t) ? "NaN" : t };
   }
   if (val instanceof RegExp) {
-    return { $t: "regexp", s: val.source, f: val.flags };
+    return { $t: "regexp", s: val.source, f: val.flags, lastIndex: val.lastIndex };
   }
   if (val instanceof Error) {
-    return { $t: "err", name: val.name || "Error", message: String(val.message ?? "") };
+    return {
+      $t: "err",
+      ctor: val.constructor?.name || val.name || "Error",
+      name: val.name || "Error",
+      message: String(val.message ?? ""),
+    };
+  }
+  if (val instanceof ArrayBuffer) {
+    const bytes = new Uint8Array(val);
+    const cap = Math.min(bytes.length, MAX_ITEMS);
+    const preview = Array.from(bytes.subarray(0, cap));
+    const node = { $t: "arraybuf", len: bytes.length, v: preview };
+    if (bytes.length > MAX_ITEMS) node.fullHash = digestValue(val);
+    return node;
   }
   if (ArrayBuffer.isView(val)) {
     const len = val.length ?? val.byteLength;
@@ -49,13 +164,17 @@ export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next
     const items = [];
     if (val instanceof DataView) {
       for (let i = 0; i < cap; i++) items.push(val.getUint8(i));
+    } else if (val instanceof Float32Array || val instanceof Float64Array) {
+      for (let i = 0; i < cap; i++) items.push(encodeNumToken(val[i]));
     } else {
       for (let i = 0; i < cap; i++) {
         const x = val[i];
         items.push(typeof x === "bigint" ? x.toString() : x);
       }
     }
-    return { $t: "typed", c: val.constructor?.name || "TypedArray", len, v: items };
+    const node = { $t: "typed", c: val.constructor?.name || "TypedArray", len, v: items };
+    if (len > MAX_ITEMS) node.fullHash = digestValue(val);
+    return node;
   }
   if (val instanceof Map) {
     const entries = [];
@@ -64,7 +183,9 @@ export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next
       if (count++ >= MAX_ITEMS) break;
       entries.push([encodeValue(k, seen, depth + 1, idBox), encodeValue(v, seen, depth + 1, idBox)]);
     }
-    return { $t: "map", id: myId, size: val.size, e: entries };
+    const node = { $t: "map", id: myId, size: val.size, e: entries };
+    if (val.size > MAX_ITEMS) node.fullHash = digestValue(val);
+    return node;
   }
   if (val instanceof Set) {
     const items = [];
@@ -73,7 +194,9 @@ export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next
       if (count++ >= MAX_ITEMS) break;
       items.push(encodeValue(v, seen, depth + 1, idBox));
     }
-    return { $t: "set", id: myId, size: val.size, v: items };
+    const node = { $t: "set", id: myId, size: val.size, v: items };
+    if (val.size > MAX_ITEMS) node.fullHash = digestValue(val);
+    return node;
   }
   if (Array.isArray(val)) {
     const len = val.length;
@@ -86,7 +209,9 @@ export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next
         items.push(encodeValue(val[i], seen, depth + 1, idBox));
       }
     }
-    return { $t: "arr", id: myId, len, v: items };
+    const node = { $t: "arr", id: myId, len, v: items };
+    if (len > MAX_ITEMS) node.fullHash = digestValue(val);
+    return node;
   }
 
   const proto = Object.getPrototypeOf(val);
@@ -103,7 +228,17 @@ export function encodeValue(val, seen = new WeakMap(), depth = 0, idBox = { next
     const k = keys[i];
     entries.push([k, encodeValue(val[k], seen, depth + 1, idBox)]);
   }
-  return { $t: "obj", id: myId, c: tagName, len: keys.length, e: entries };
+  const node = { $t: "obj", id: myId, c: tagName, len: keys.length, e: entries };
+  if (keys.length > MAX_ITEMS) node.fullHash = digestValue(val);
+  return node;
+}
+
+function decodeNumToken(tok) {
+  if (tok === "NaN") return Number.NaN;
+  if (tok === "-0") return -0;
+  if (tok === "Infinity") return Infinity;
+  if (tok === "-Infinity") return -Infinity;
+  return tok;
 }
 
 export function decodeValue(node) {
@@ -117,17 +252,30 @@ export function decodeValue(node) {
     case "str":
       return node.v;
     case "num":
-      if (node.v === "NaN") return Number.NaN;
-      if (node.v === "-0") return -0;
-      if (node.v === "Infinity") return Infinity;
-      if (node.v === "-Infinity") return -Infinity;
-      return node.v;
+      return decodeNumToken(node.v);
     case "bigint":
       return BigInt(node.v);
     case "date":
       return new Date(node.v === "NaN" ? Number.NaN : node.v);
-    case "regexp":
-      return new RegExp(node.s, node.f);
+    case "regexp": {
+      const r = new RegExp(node.s, node.f);
+      if (typeof node.lastIndex === "number") r.lastIndex = node.lastIndex;
+      return r;
+    }
+    case "arraybuf":
+      return new Uint8Array(node.v).buffer;
+    case "typed": {
+      const Ctor = globalThis[node.c];
+      if (node.c === "DataView") return new DataView(new Uint8Array(node.v).buffer);
+      if (typeof Ctor === "function") {
+        const vals =
+          node.c === "BigInt64Array" || node.c === "BigUint64Array"
+            ? node.v.map((x) => BigInt(x))
+            : node.v.map((x) => decodeNumToken(x));
+        return new Ctor(vals);
+      }
+      return new Uint8Array(node.v);
+    }
     case "arr": {
       const out = new Array(node.len);
       for (let i = 0; i < node.v.length; i++) {
@@ -156,9 +304,24 @@ export function decodeValue(node) {
   }
 }
 
+function equalNumTokens(a, b, opts) {
+  if (Object.is(a, b)) return true;
+  if (opts.ignoreNegZero && ((a === "-0" && b === 0) || (a === 0 && b === "-0"))) {
+    return true;
+  }
+  if (opts.floatEps > 0 && typeof a === "number" && typeof b === "number") {
+    return Math.abs(a - b) <= opts.floatEps;
+  }
+  return false;
+}
+
 export function equalEncoded(a, b, opts = {}) {
-  const ignoreNegZero = Boolean(opts.ignoreNegZero);
-  const floatEps = typeof opts.floatEps === "number" ? opts.floatEps : 0;
+  const normOpts = {
+    ignoreNegZero: Boolean(opts.ignoreNegZero),
+    floatEps: typeof opts.floatEps === "number" ? opts.floatEps : 0,
+    strictErrors: Boolean(opts.strictErrors),
+    ignorePrototype: Boolean(opts.ignorePrototype),
+  };
 
   if (a === b) return true;
   if (!a || !b || a.$t !== b.$t) return false;
@@ -167,67 +330,85 @@ export function equalEncoded(a, b, opts = {}) {
     case "undef":
     case "null":
     case "hole":
-    case "depth":
       return true;
+    case "depth":
+      return a.hash === b.hash;
     case "bool":
     case "bigint":
     case "sym":
       return a.v === b.v;
     case "str":
-      return a.v === b.v && (a.len ?? a.v.length) === (b.len ?? b.v.length);
+      if ((a.len ?? a.v.length) !== (b.len ?? b.v.length)) return false;
+      if (a.hash || b.hash) return a.hash === b.hash;
+      return a.v === b.v;
     case "fn":
       return a.name === b.name;
     case "ref":
       return a.id === b.id;
-    case "num": {
-      if (a.v === b.v) return true;
-      if (ignoreNegZero && ((a.v === "-0" && b.v === 0) || (a.v === 0 && b.v === "-0"))) {
-        return true;
-      }
-      if (floatEps > 0 && typeof a.v === "number" && typeof b.v === "number") {
-        return Math.abs(a.v - b.v) <= floatEps;
-      }
-      return false;
-    }
+    case "num":
+      return equalNumTokens(a.v, b.v, normOpts);
     case "date":
       return a.v === b.v;
     case "regexp":
-      return a.s === b.s && a.f === b.f;
-    case "err":
-      if (a.name !== b.name) return false;
-      return opts.strictErrors ? a.message === b.message : true;
+      return a.s === b.s && a.f === b.f && (a.lastIndex ?? 0) === (b.lastIndex ?? 0);
+    case "err": {
+      const ctorA = a.ctor || a.name;
+      const ctorB = b.ctor || b.name;
+      if (a.name !== b.name || ctorA !== ctorB) return false;
+      return normOpts.strictErrors ? a.message === b.message : true;
+    }
+    case "arraybuf":
+      if (a.len !== b.len || a.v.length !== b.v.length) return false;
+      if (a.fullHash || b.fullHash) return a.fullHash === b.fullHash;
+      for (let i = 0; i < a.v.length; i++) {
+        if (a.v[i] !== b.v[i]) return false;
+      }
+      return true;
     case "typed":
       if (a.c !== b.c || a.len !== b.len || a.v.length !== b.v.length) return false;
+      if (a.fullHash || b.fullHash) return a.fullHash === b.fullHash;
       for (let i = 0; i < a.v.length; i++) {
-        if (!Object.is(a.v[i], b.v[i])) return false;
+        if (!equalNumTokens(a.v[i], b.v[i], normOpts)) return false;
       }
       return true;
     case "arr":
       if (a.len !== b.len || a.v.length !== b.v.length) return false;
+      if (a.fullHash || b.fullHash) {
+        if (a.fullHash !== b.fullHash) return false;
+      }
       for (let i = 0; i < a.v.length; i++) {
-        if (!equalEncoded(a.v[i], b.v[i], opts)) return false;
+        if (!equalEncoded(a.v[i], b.v[i], normOpts)) return false;
       }
       return true;
     case "obj":
       if (a.len !== b.len || a.e.length !== b.e.length) return false;
-      if (!opts.ignorePrototype && a.c !== b.c) return false;
+      if (!normOpts.ignorePrototype && a.c !== b.c) return false;
+      if (a.fullHash || b.fullHash) {
+        if (a.fullHash !== b.fullHash) return false;
+      }
       for (let i = 0; i < a.e.length; i++) {
         if (a.e[i][0] !== b.e[i][0]) return false;
-        if (!equalEncoded(a.e[i][1], b.e[i][1], opts)) return false;
+        if (!equalEncoded(a.e[i][1], b.e[i][1], normOpts)) return false;
       }
       return true;
     case "map":
       if (a.size !== b.size || a.e.length !== b.e.length) return false;
+      if (a.fullHash || b.fullHash) {
+        if (a.fullHash !== b.fullHash) return false;
+      }
       for (let i = 0; i < a.e.length; i++) {
-        if (!equalEncoded(a.e[i][0], b.e[i][0], opts) || !equalEncoded(a.e[i][1], b.e[i][1], opts)) {
+        if (!equalEncoded(a.e[i][0], b.e[i][0], normOpts) || !equalEncoded(a.e[i][1], b.e[i][1], normOpts)) {
           return false;
         }
       }
       return true;
     case "set":
       if (a.size !== b.size || a.v.length !== b.v.length) return false;
+      if (a.fullHash || b.fullHash) {
+        if (a.fullHash !== b.fullHash) return false;
+      }
       for (let i = 0; i < a.v.length; i++) {
-        if (!equalEncoded(a.v[i], b.v[i], opts)) return false;
+        if (!equalEncoded(a.v[i], b.v[i], normOpts)) return false;
       }
       return true;
     default:
@@ -241,6 +422,13 @@ export function compareOutcomes(baseOut, workOut, opts = {}) {
       equivalent: true,
       impure: true,
       reason: baseOut.kind === "impure" ? baseOut.detail : workOut.detail,
+    };
+  }
+  if (baseOut.kind === "unsupported" || workOut.kind === "unsupported") {
+    return {
+      equivalent: true,
+      unsupported: true,
+      reason: baseOut.kind === "unsupported" ? baseOut.detail : workOut.detail,
     };
   }
   if (baseOut.kind === "timeout" && workOut.kind === "timeout") {
@@ -261,19 +449,30 @@ export function compareOutcomes(baseOut, workOut, opts = {}) {
     };
   }
   if (baseOut.kind === "throw") {
-    if (baseOut.error.name !== workOut.error.name) {
+    const bCtor = baseOut.error.ctor || baseOut.error.name;
+    const wCtor = workOut.error.ctor || workOut.error.name;
+    if (baseOut.error.name !== workOut.error.name || bCtor !== wCtor) {
       return {
         equivalent: false,
         diffKind: "error-type-mismatch",
-        summary: `Error type changed: ${baseOut.error.name} -> ${workOut.error.name}`,
+        summary: `Error class changed: ${bCtor}(${baseOut.error.name}) -> ${wCtor}(${workOut.error.name})`,
       };
     }
     if (opts.strictErrors && baseOut.error.message !== workOut.error.message) {
       return {
         equivalent: false,
         diffKind: "error-message-mismatch",
-        summary: `Error message changed`,
+        summary: "Error message changed",
       };
+    }
+    if (opts.checkMutation !== false && baseOut.argsAfter && workOut.argsAfter) {
+      if (!equalEncoded(baseOut.argsAfter, workOut.argsAfter, opts)) {
+        return {
+          equivalent: false,
+          diffKind: "arg-mutation-mismatch",
+          summary: "In-place input argument mutation differs on throw path",
+        };
+      }
     }
     return { equivalent: true };
   }
@@ -310,7 +509,7 @@ export function formatEncoded(node, depth = 0) {
     case "hole":
       return "<empty>";
     case "depth":
-      return "[MaxDepth]";
+      return `[MaxDepth #${(node.hash || "").slice(0, 8)}]`;
     case "ref":
       return `[Circular #${node.id}]`;
     case "bool":
@@ -325,14 +524,16 @@ export function formatEncoded(node, depth = 0) {
       return `[Function${node.name ? `: ${node.name}` : ""}]`;
     case "str": {
       const s = JSON.stringify(node.v);
-      return node.trunc ? `${s.slice(0, 120)}... (len=${node.len})` : s.length > 160 ? `${s.slice(0, 157)}..."` : s;
+      return node.trunc ? `${s.slice(0, 120)}... (len=${node.len}, sha256=${node.hash.slice(0, 8)})` : s.length > 160 ? `${s.slice(0, 157)}..."` : s;
     }
     case "date":
       return node.v === "NaN" ? "new Date(NaN)" : `new Date(${JSON.stringify(new Date(node.v).toISOString())})`;
     case "regexp":
-      return `/${node.s}/${node.f}`;
+      return `/${node.s}/${node.f}${node.lastIndex ? ` (lastIndex=${node.lastIndex})` : ""}`;
     case "err":
-      return `${node.name}(${JSON.stringify(node.message)})`;
+      return `${node.ctor || node.name}(${JSON.stringify(node.message)})`;
+    case "arraybuf":
+      return `ArrayBuffer(${node.len}) [${node.v.slice(0, 8).join(", ")}${node.len > 8 ? ", ..." : ""}]`;
     case "typed":
       return `${node.c}([${node.v.slice(0, 8).join(", ")}${node.len > 8 ? `, ...(${node.len})` : ""}])`;
     case "arr": {
@@ -361,9 +562,15 @@ export function formatEncoded(node, depth = 0) {
 
 export function formatOutcome(outcome) {
   if (outcome.kind === "return") return formatEncoded(outcome.value);
-  if (outcome.kind === "throw") return `THROWS ${outcome.error.name}: ${JSON.stringify(outcome.error.message)}`;
+  if (outcome.kind === "throw") {
+    const label = outcome.error.ctor && outcome.error.ctor !== outcome.error.name
+      ? `${outcome.error.ctor} (${outcome.error.name})`
+      : outcome.error.name;
+    return `THROWS ${label}: ${JSON.stringify(outcome.error.message)}`;
+  }
   if (outcome.kind === "timeout") return `TIMEOUT (${outcome.timeoutMs}ms)`;
   if (outcome.kind === "impure") return `BLOCKED_IMPURE (${outcome.detail})`;
+  if (outcome.kind === "unsupported") return `SKIPPED_UNSUPPORTED (${outcome.detail})`;
   return String(outcome.kind);
 }
 
@@ -386,9 +593,30 @@ export function formatJsLiteral(node, depth = 0) {
     case "date":
       return node.v === "NaN" ? "new Date(NaN)" : `new Date(${node.v})`;
     case "regexp":
-      return `new RegExp(${JSON.stringify(node.s)}, ${JSON.stringify(node.f)})`;
-    case "arr":
-      return `[${node.v.map((x) => (x.$t === "hole" ? "" : formatJsLiteral(x, depth + 1))).join(", ")}]`;
+      return `Object.assign(new RegExp(${JSON.stringify(node.s)}, ${JSON.stringify(node.f)}), { lastIndex: ${node.lastIndex ?? 0} })`;
+    case "arraybuf":
+      return `new Uint8Array([${node.v.join(", ")}]).buffer`;
+    case "typed": {
+      if (node.c === "DataView") return `new DataView(new Uint8Array([${node.v.join(", ")}]).buffer)`;
+      const items =
+        node.c === "BigInt64Array" || node.c === "BigUint64Array"
+          ? node.v.map((x) => `${x}n`).join(", ")
+          : node.v.map((x) => String(x)).join(", ");
+      return `new ${node.c}([${items}])`;
+    }
+    case "arr": {
+      const hasHole = node.v.some((x) => x?.$t === "hole") || node.len > node.v.length;
+      if (!hasHole) {
+        return `[${node.v.map((x) => formatJsLiteral(x, depth + 1)).join(", ")}]`;
+      }
+      const pairs = [];
+      for (let i = 0; i < node.v.length; i++) {
+        if (node.v[i]?.$t !== "hole") {
+          pairs.push(`${i}: ${formatJsLiteral(node.v[i], depth + 1)}`);
+        }
+      }
+      return `Object.assign(new Array(${node.len}), { ${pairs.join(", ")} })`;
+    }
     case "obj": {
       const pairs = node.e.map(([k, v]) => `${JSON.stringify(k)}: ${formatJsLiteral(v, depth + 1)}`);
       if (node.c === "null-proto") {

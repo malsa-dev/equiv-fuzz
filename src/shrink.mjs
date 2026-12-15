@@ -101,14 +101,17 @@ function complexityScore(encodedArgs) {
 }
 
 /**
- * Greedily shrinks a counterexample argument list while preserving behavioral divergence.
+ * Greedily shrinks a counterexample argument list while preserving the original
+ * divergence kind and minimum required parameter count.
  */
-export async function shrinkCounterexample(initialArgs, initialDiff, testDiffFn, maxProbes = 90) {
+export async function shrinkCounterexample(initialArgs, initialDiff, testDiffFn, maxProbes = 90, opts = {}) {
   let bestArgs = initialArgs;
   let bestDiff = initialDiff;
   let bestScore = complexityScore(bestArgs);
   let probes = 0;
   let shrinkSteps = 0;
+  const requiredDiffKind = opts.preserveDiffKind === false ? null : initialDiff.cmp?.diffKind || null;
+  const minArity = typeof opts.minArity === "number" ? opts.minArity : 0;
   const tried = new Set([JSON.stringify(bestArgs)]);
 
   async function tryCandidate(candArgs) {
@@ -121,6 +124,9 @@ export async function shrinkCounterexample(initialArgs, initialDiff, testDiffFn,
     probes++;
     const res = await testDiffFn(candArgs);
     if (res && res.differs) {
+      if (requiredDiffKind && res.cmp?.diffKind !== requiredDiffKind) {
+        return false;
+      }
       bestArgs = candArgs;
       bestDiff = res;
       bestScore = score;
@@ -134,8 +140,8 @@ export async function shrinkCounterexample(initialArgs, initialDiff, testDiffFn,
   while (improved && probes < maxProbes) {
     improved = false;
 
-    // 1. Try dropping trailing optional arguments
-    if (bestArgs.length > 1) {
+    // 1. Try dropping trailing optional arguments (never below minArity)
+    if (bestArgs.length > Math.max(1, minArity)) {
       if (await tryCandidate(bestArgs.slice(0, -1))) {
         improved = true;
         continue;

@@ -43,6 +43,7 @@ export class WorkerClient {
       EQUIV_FUZZ_FREEZE_NONDET: this.opts.freezeNondet === false ? "0" : "1",
     };
     const child = fork(WORKER_SCRIPT, [], {
+      cwd: this.opts.cwd || path.dirname(this.filePath),
       execArgv: workerExecArgv(this.filePath),
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       env,
@@ -104,8 +105,8 @@ export class WorkerClient {
     if (!this.loaded) await this.start();
     try {
       const res = await this._request(
-        { type: "execOne", fnName, encodedArgs, checkMutation },
-        timeoutMs
+        { type: "execOne", fnName, encodedArgs, checkMutation, timeoutMs },
+        timeoutMs + 40
       );
       if (!res.ok) throw new Error(res.message || "Worker execOne failed");
       return res.result;
@@ -118,10 +119,10 @@ export class WorkerClient {
     }
   }
 
-  async execBatch(fnName, encodedArgLists, batchTimeoutMs, checkMutation) {
+  async execBatch(fnName, encodedArgLists, batchTimeoutMs, checkMutation, perCallTimeoutMs = 0) {
     if (!this.loaded) await this.start();
     const res = await this._request(
-      { type: "execBatch", fnName, encodedArgLists, checkMutation },
+      { type: "execBatch", fnName, encodedArgLists, checkMutation, timeoutMs: perCallTimeoutMs },
       batchTimeoutMs
     );
     if (!res.ok) throw new Error(res.message || "Worker execBatch failed");
@@ -210,8 +211,8 @@ export async function fuzzFunctionPair(baseWorker, workWorker, fnMeta, minedSeed
     let batchTimedOut = false;
 
     const settled = await Promise.allSettled([
-      baseWorker.execBatch(fnMeta.name, chunk, batchTimeout, checkMutation),
-      workWorker.execBatch(fnMeta.name, chunk, batchTimeout, checkMutation),
+      baseWorker.execBatch(fnMeta.name, chunk, batchTimeout, checkMutation, timeoutMs),
+      workWorker.execBatch(fnMeta.name, chunk, batchTimeout, checkMutation, timeoutMs),
     ]);
 
     const timedOutAny = settled.some((s) => s.status === "rejected" && s.reason?.code === "WORKER_TIMEOUT");
@@ -247,6 +248,16 @@ export async function fuzzFunctionPair(baseWorker, workWorker, fnMeta, minedSeed
             durationMs: Math.round(performance.now() - t0),
           };
         }
+        if (cmp.unsupported) {
+          return {
+            name: fnMeta.name,
+            displayName: fnMeta.displayName,
+            status: "skipped_unsupported",
+            reason: `unsupported callable (${cmp.reason})`,
+            executed,
+            durationMs: Math.round(performance.now() - t0),
+          };
+        }
         if (!cmp.equivalent) {
           return await finalizeDivergence(baseWorker, workWorker, fnMeta, encodedArgs, { baseOut: bOut, workOut: wOut, cmp }, executed, t0, timeoutMs, checkMutation, compareOpts);
         }
@@ -264,6 +275,16 @@ export async function fuzzFunctionPair(baseWorker, workWorker, fnMeta, minedSeed
           displayName: fnMeta.displayName,
           status: "skipped_impure",
           reason: `runtime guard blocked ${cmp.reason}`,
+          executed,
+          durationMs: Math.round(performance.now() - t0),
+        };
+      }
+      if (cmp.unsupported) {
+        return {
+          name: fnMeta.name,
+          displayName: fnMeta.displayName,
+          status: "skipped_unsupported",
+          reason: `unsupported callable (${cmp.reason})`,
           executed,
           durationMs: Math.round(performance.now() - t0),
         };
@@ -307,6 +328,7 @@ async function finalizeDivergence(
   checkMutation,
   compareOpts
 ) {
+  const minArity = (fnMeta.params || []).filter((p) => !p.optional && !p.rest).length;
   const shrunk = await shrinkCounterexample(
     initialArgs,
     initialDiff,
@@ -316,10 +338,11 @@ async function finalizeDivergence(
         workWorker.execOne(fnMeta.name, candArgs, timeoutMs, checkMutation),
       ]);
       const cmp = compareOutcomes(bOut, wOut, compareOpts);
-      if (cmp.impure || cmp.equivalent) return { differs: false };
+      if (cmp.impure || cmp.unsupported || cmp.equivalent) return { differs: false };
       return { differs: true, baseOut: bOut, workOut: wOut, cmp };
     },
-    initialDiff.cmp.diffKind === "timeout-mismatch" ? 20 : 90
+    initialDiff.cmp.diffKind === "timeout-mismatch" ? 20 : 90,
+    { minArity, preserveDiffKind: true }
   );
 
   return {

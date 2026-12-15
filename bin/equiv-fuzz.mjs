@@ -49,6 +49,40 @@ Options:
 `);
 }
 
+function requireOptionValue(argv, idx, flag, allowNegativeNumber = false) {
+  const val = argv[idx];
+  if (val === undefined || val === "") {
+    throw new Error(`Option ${flag} requires a value`);
+  }
+  if (val.startsWith("-")) {
+    if (allowNegativeNumber && /^-\d+$/.test(val)) return val;
+    throw new Error(`Option ${flag} requires a value (got flag ${val})`);
+  }
+  return val;
+}
+
+function parseStrictInt(raw, flag, minVal) {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${flag} must be a positive integer >= ${minVal} (got ${JSON.stringify(raw)})`);
+  }
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(n) || n < minVal) {
+    throw new Error(`${flag} must be an integer >= ${minVal} (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+
+function parseStrictNonNegFloat(raw, flag) {
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw)) {
+    throw new Error(`${flag} must be a non-negative number (got ${JSON.stringify(raw)})`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`${flag} must be a non-negative finite number (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+
 function parseCliArgs(argv) {
   const positional = [];
   const opts = {
@@ -81,24 +115,21 @@ function parseCliArgs(argv) {
     } else if (a === "-v" || a === "--version") {
       opts.version = true;
     } else if (a === "--base") {
-      opts.base = argv[++i];
+      opts.base = requireOptionValue(argv, ++i, "--base");
     } else if (a === "--target") {
-      opts.target = argv[++i];
+      opts.target = requireOptionValue(argv, ++i, "--target");
     } else if (a === "--file") {
-      opts.fileFilters.push(argv[++i]);
+      opts.fileFilters.push(requireOptionValue(argv, ++i, "--file"));
     } else if (a === "--fn") {
-      opts.fnFilters.push(argv[++i]);
+      opts.fnFilters.push(requireOptionValue(argv, ++i, "--fn"));
     } else if (a === "--runs") {
-      opts.runs = Number.parseInt(argv[++i], 10);
-      if (!Number.isFinite(opts.runs) || opts.runs < 1) throw new Error("--runs must be a positive integer");
+      opts.runs = parseStrictInt(requireOptionValue(argv, ++i, "--runs"), "--runs", 1);
     } else if (a === "--seed") {
-      opts.seed = argv[++i];
+      opts.seed = requireOptionValue(argv, ++i, "--seed", true);
     } else if (a === "--timeout") {
-      opts.timeoutMs = Number.parseInt(argv[++i], 10);
-      if (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 10) throw new Error("--timeout must be >= 10ms");
+      opts.timeoutMs = parseStrictInt(requireOptionValue(argv, ++i, "--timeout"), "--timeout", 10);
     } else if (a === "--float-eps") {
-      opts.floatEps = Number.parseFloat(argv[++i]);
-      if (!Number.isFinite(opts.floatEps) || opts.floatEps < 0) throw new Error("--float-eps must be >= 0");
+      opts.floatEps = parseStrictNonNegFloat(requireOptionValue(argv, ++i, "--float-eps"), "--float-eps");
     } else if (a === "--ignore-neg-zero") {
       opts.ignoreNegZero = true;
     } else if (a === "--strict-errors") {
@@ -112,7 +143,7 @@ function parseCliArgs(argv) {
     } else if (a === "--include-tests") {
       opts.includeTests = true;
     } else if (a === "--write-test") {
-      opts.writeTest = argv[++i];
+      opts.writeTest = requireOptionValue(argv, ++i, "--write-test");
     } else if (a === "--no-emit-test") {
       opts.emitTest = false;
     } else if (a === "--no-fail-on-diff") {

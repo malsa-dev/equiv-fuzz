@@ -116,11 +116,11 @@ This package ships a ready-to-use skill at [`skills/equiv-fuzz/SKILL.md`](./skil
 
 ## Scope & Known Limitations
 
-- **Not an OS security sandbox**: runtime I/O guards monkey-patch standard Node.js write/process/network APIs (`fs` write methods, `child_process`, `http`/`https`/`net`, `fetch`, `process.exit`) and call `module.syncBuiltinESMExports()` to prevent accidental side effects during fuzzing of trusted local repos. They are safety guardrails for developer workflows, not an adversarial isolation boundary against untrusted code.
+- **Not an OS security sandbox**: runtime I/O guards monkey-patch standard Node.js write/process/network APIs (`fs` write/open-write/stream/cp methods, `child_process`, `http`/`https`/`net`, `fetch`, `process.exit`) and call `module.syncBuiltinESMExports()` to prevent accidental side effects during fuzzing of trusted local repos. They are safety guardrails for developer workflows, not an adversarial isolation boundary against untrusted code.
 - **Intended behavior changes will show as `[DIFF]`**: if you intentionally fixed a bug, `equiv-fuzz` will surface the exact inputs where behavior changed — inspect the witness to confirm only the intended cases changed.
 - **TypeScript execution**: `.ts`/`.mts`/`.cts` modules use Node.js native type stripping (`Node >= 22.6`, built-in on Node 23.6+ / 24+ / 26+). On Node 20–22.5, `.js`/`.mjs`/`.cjs` work out of the box while `.ts` files require Node >= 22.6 or transpiled output.
 - **Pure / deterministic functions work best**: stateful class methods, DOM/browser modules, or functions depending on live external DBs/sockets are either skipped by the runtime guard (`skipped_impure`) or need pure extracted helpers.
-- **Platform verification**: tested on Windows (`Node v26.13.0`, `19/19` tests passing); POSIX symlink and process-kill paths are implemented but not yet natively tested on Linux/macOS CI.
+- **Platform verification**: tested on Windows (`Node v26.13.0`, `30/30` tests passing); POSIX symlink and process-kill paths are implemented but not yet natively tested on Linux/macOS CI.
 
 ## License
 

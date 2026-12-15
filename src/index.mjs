@@ -5,6 +5,16 @@ import { getChangedCodeFiles, getRepoRoot, materializeGitRef, readFileAtRef } fr
 import { normalizeSeed } from "./prng.mjs";
 import { fuzzFunctionPair, supportsNativeTypeScript, WorkerClient } from "./runner.mjs";
 
+function deriveFnSeed(baseSeed, relFile, fnName) {
+  let h = (2166136261 ^ (baseSeed >>> 0)) >>> 0;
+  const key = `${relFile.replace(/\\/g, "/")}::${fnName}`;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h || 1;
+}
+
 function matchesFilter(value, filters) {
   if (!filters || filters.length === 0) return true;
   const norm = value.replace(/\\/g, "/");
@@ -26,6 +36,33 @@ function isExecutableEntrypoint(relPath, src) {
   return false;
 }
 
+function mergeParamSpecs(baseParams = [], workParams = []) {
+  const maxLen = Math.max(baseParams.length, workParams.length);
+  const merged = [];
+  for (let i = 0; i < maxLen; i++) {
+    const bp = baseParams[i];
+    const wp = workParams[i];
+    if (bp && !wp) {
+      merged.push({ ...bp });
+    } else if (!bp && wp) {
+      merged.push({ ...wp, optional: true });
+    } else {
+      const sameKind = bp.type?.kind === wp.type?.kind;
+      const mergedType = sameKind
+        ? (wp.type?.kind !== "any" ? wp.type : bp.type)
+        : { kind: "union", members: [bp.type, wp.type].filter(Boolean) };
+      merged.push({
+        name: wp.name || bp.name,
+        optional: Boolean(bp.optional && wp.optional),
+        rest: Boolean(bp.rest || wp.rest),
+        hasDefault: Boolean(bp.hasDefault || wp.hasDefault),
+        type: mergedType,
+      });
+    }
+  }
+  return merged;
+}
+
 function buildFunctionMetaList(baseSrc, workSrc, commonRuntimeExports, fnFilters) {
   const baseFns = new Map(extractExportedFunctions(baseSrc).map((f) => [f.name, f]));
   const workFns = new Map(extractExportedFunctions(workSrc).map((f) => [f.name, f]));
@@ -34,22 +71,53 @@ function buildFunctionMetaList(baseSrc, workSrc, commonRuntimeExports, fnFilters
   const metas = [];
   for (const name of names) {
     if (!matchesFilter(name, fnFilters)) continue;
-    const meta = workFns.get(name) || baseFns.get(name) || {
-      name,
-      displayName: name,
-      isAsync: false,
-      isDefault: name === "default",
-      params: [{ name: "arg0", optional: false, rest: false, hasDefault: false, type: { kind: "any" } }],
-    };
-    metas.push(meta);
+    const bf = baseFns.get(name);
+    const wf = workFns.get(name);
+    if (bf && wf) {
+      metas.push({
+        name,
+        displayName: wf.displayName || bf.displayName || name,
+        isAsync: Boolean(bf.isAsync || wf.isAsync),
+        isDefault: Boolean(bf.isDefault || wf.isDefault),
+        params: mergeParamSpecs(bf.params, wf.params),
+      });
+    } else if (bf || wf) {
+      metas.push(bf || wf);
+    } else {
+      metas.push({
+        name,
+        displayName: name,
+        isAsync: false,
+        isDefault: name === "default",
+        params: [{ name: "arg0", optional: false, rest: false, hasDefault: false, type: { kind: "any" } }],
+      });
+    }
   }
   return metas;
 }
 
+function extractReportOpts(opts) {
+  return {
+    base: opts.base || "HEAD",
+    target: opts.target || "WORKTREE",
+    runs: opts.runs ?? 1000,
+    timeoutMs: opts.timeoutMs ?? 150,
+    floatEps: opts.floatEps || 0,
+    ignoreNegZero: Boolean(opts.ignoreNegZero),
+    strictErrors: Boolean(opts.strictErrors),
+    checkMutation: opts.checkMutation !== false,
+    freezeNondet: opts.freezeNondet !== false,
+    allowImpure: Boolean(opts.allowImpure),
+  };
+}
+
 async function fuzzFilePair({
   relFile,
+  baseFileLabel,
   baseAbsPath,
   workAbsPath,
+  baseCwd,
+  workCwd,
   baseSrc,
   workSrc,
   seedMap,
@@ -60,6 +128,8 @@ async function fuzzFilePair({
   if (isTs && !supportsNativeTypeScript()) {
     return {
       file: relFile,
+      baseFile: baseFileLabel || relFile,
+      targetAbsPath: workAbsPath,
       error: `TypeScript execution requires Node >= 22.6 (current: ${process.version}).`,
       functions: [],
     };
@@ -68,13 +138,15 @@ async function fuzzFilePair({
   if (!opts.allowImpure && (!opts.fileFilters || opts.fileFilters.length === 0) && isExecutableEntrypoint(relFile, workSrc)) {
     return {
       file: relFile,
+      baseFile: baseFileLabel || relFile,
+      targetAbsPath: workAbsPath,
       skippedReason: "CLI entrypoint script skipped by default (pass --file or --allow-impure to include).",
       functions: [],
     };
   }
 
-  const baseWorker = new WorkerClient(baseAbsPath, opts);
-  const workWorker = new WorkerClient(workAbsPath, opts);
+  const baseWorker = new WorkerClient(baseAbsPath, { ...opts, cwd: baseCwd });
+  const workWorker = new WorkerClient(workAbsPath, { ...opts, cwd: workCwd });
 
   try {
     let baseExports;
@@ -85,12 +157,16 @@ async function fuzzFilePair({
       if (err.impure) {
         return {
           file: relFile,
+          baseFile: baseFileLabel || relFile,
+          targetAbsPath: workAbsPath,
           skippedReason: `Top-level impure side-effect blocked on import (${err.message}); pass --allow-impure to force.`,
           functions: [],
         };
       }
       return {
         file: relFile,
+        baseFile: baseFileLabel || relFile,
+        targetAbsPath: workAbsPath,
         error: `Failed to import module: ${err.message.split("\n")[0]}`,
         functions: [],
       };
@@ -101,13 +177,12 @@ async function fuzzFilePair({
     const metas = buildFunctionMetaList(baseSrc, workSrc, commonExports, opts.fnFilters);
 
     const fnResults = [];
-    for (let i = 0; i < metas.length; i++) {
-      const fnMeta = metas[i];
+    for (const fnMeta of metas) {
       const mined = seedMap.get(fnMeta.name) || [];
       try {
         const res = await fuzzFunctionPair(baseWorker, workWorker, fnMeta, mined, {
           ...opts,
-          seed: ((seed + i * 2654435761) >>> 0) || 1,
+          seed: deriveFnSeed(seed, relFile, fnMeta.name),
         });
         res.isAsync = Boolean(fnMeta.isAsync);
         fnResults.push(res);
@@ -123,6 +198,8 @@ async function fuzzFilePair({
 
     return {
       file: relFile,
+      baseFile: baseFileLabel || relFile,
+      targetAbsPath: workAbsPath,
       purity: checkPurity(workSrc),
       functions: fnResults,
     };
@@ -139,7 +216,7 @@ function summarizeFiles(fileResults) {
     for (const fn of f.functions || []) {
       if (fn.status === "equivalent") summary.equivalent++;
       else if (fn.status === "divergent") summary.divergent++;
-      else if (fn.status === "skipped_impure") summary.skipped++;
+      else if (fn.status === "skipped_impure" || fn.status === "skipped_unsupported") summary.skipped++;
       else if (fn.status === "error") summary.errors++;
     }
   }
@@ -168,8 +245,11 @@ export async function compareFiles(beforeFile, afterFile, opts = {}) {
 
   const fileRes = await fuzzFilePair({
     relFile: path.basename(workAbs),
+    baseFileLabel: path.basename(baseAbs),
     baseAbsPath: baseAbs,
     workAbsPath: workAbs,
+    baseCwd: path.dirname(baseAbs),
+    workCwd: path.dirname(workAbs),
     baseSrc,
     workSrc,
     seedMap,
@@ -182,8 +262,10 @@ export async function compareFiles(beforeFile, afterFile, opts = {}) {
     mode: "compare",
     baseLabel: beforeFile,
     targetLabel: afterFile,
+    targetAbsPath: workAbs,
     seed,
     runs,
+    options: extractReportOpts({ ...opts, runs }),
     durationMs: Math.round(performance.now() - t0),
     files,
     summary: summarizeFiles(files),
@@ -198,32 +280,36 @@ export async function discoverTargets(opts = {}) {
 
   let changed = getChangedCodeFiles(repoRoot, baseRef, targetRef, { includeTests: opts.includeTests });
   if (opts.fileFilters && opts.fileFilters.length > 0) {
-    changed = changed.filter((f) => matchesFilter(f, opts.fileFilters));
+    changed = changed.filter((entry) => matchesFilter(entry.targetPath, opts.fileFilters) || matchesFilter(entry.basePath, opts.fileFilters));
   }
 
   const items = [];
   const allFnNames = [];
-  for (const relFile of changed) {
-    const baseSrc = readFileAtRef(repoRoot, baseRef, relFile);
+  for (const { basePath, targetPath } of changed) {
+    const baseSrc = readFileAtRef(repoRoot, baseRef, basePath);
     const workSrc =
       targetRef === "WORKTREE"
-        ? fs.readFileSync(path.join(repoRoot, relFile), "utf8")
-        : readFileAtRef(repoRoot, targetRef, relFile);
+        ? fs.readFileSync(path.join(repoRoot, targetPath), "utf8")
+        : readFileAtRef(repoRoot, targetRef, targetPath);
     const baseFns = new Map(extractExportedFunctions(baseSrc).map((f) => [f.name, f]));
     const workFns = extractExportedFunctions(workSrc);
     const common = workFns
       .filter((f) => baseFns.has(f.name) && matchesFilter(f.name, opts.fnFilters))
-      .map((f) => ({
-        name: f.name,
-        displayName: f.displayName,
-        isAsync: f.isAsync,
-        params: f.params.map((p) => `${p.name}:${p.type?.kind || "any"}`),
-      }));
+      .map((f) => {
+        const mergedParams = mergeParamSpecs(baseFns.get(f.name).params, f.params);
+        return {
+          name: f.name,
+          displayName: f.displayName,
+          isAsync: Boolean(f.isAsync || baseFns.get(f.name).isAsync),
+          params: mergedParams.map((p) => `${p.name}:${p.type?.kind || "any"}`),
+        };
+      });
     for (const c of common) allFnNames.push(c.name);
     items.push({
-      file: relFile,
+      file: targetPath,
+      baseFile: basePath,
       purity: checkPurity(workSrc),
-      isEntrypoint: isExecutableEntrypoint(relFile, workSrc),
+      isEntrypoint: isExecutableEntrypoint(targetPath, workSrc),
       functions: common,
     });
   }
@@ -248,7 +334,7 @@ export async function runGitEquivFuzz(opts = {}) {
 
   let changed = getChangedCodeFiles(repoRoot, baseRef, targetRef, { includeTests: opts.includeTests });
   if (opts.fileFilters && opts.fileFilters.length > 0) {
-    changed = changed.filter((f) => matchesFilter(f, opts.fileFilters));
+    changed = changed.filter((entry) => matchesFilter(entry.targetPath, opts.fileFilters) || matchesFilter(entry.basePath, opts.fileFilters));
   }
 
   if (changed.length === 0) {
@@ -259,22 +345,22 @@ export async function runGitEquivFuzz(opts = {}) {
       targetLabel: targetRef,
       seed,
       runs,
+      options: extractReportOpts({ ...opts, runs }),
       durationMs: Math.round(performance.now() - t0),
       files: [],
       summary: summarizeFiles([]),
     };
   }
 
-  // Mine domain seeds once from repo test files for all candidate exported function names
   const allNames = new Set();
   const srcCache = new Map();
-  for (const relFile of changed) {
-    const baseSrc = readFileAtRef(repoRoot, baseRef, relFile);
+  for (const entry of changed) {
+    const baseSrc = readFileAtRef(repoRoot, baseRef, entry.basePath);
     const workSrc =
       targetRef === "WORKTREE"
-        ? fs.readFileSync(path.join(repoRoot, relFile), "utf8")
-        : readFileAtRef(repoRoot, targetRef, relFile);
-    srcCache.set(relFile, { baseSrc, workSrc });
+        ? fs.readFileSync(path.join(repoRoot, entry.targetPath), "utf8")
+        : readFileAtRef(repoRoot, targetRef, entry.targetPath);
+    srcCache.set(entry.targetPath, { baseSrc, workSrc, basePath: entry.basePath });
     for (const f of extractExportedFunctions(workSrc)) allNames.add(f.name);
     for (const f of extractExportedFunctions(baseSrc)) allNames.add(f.name);
   }
@@ -285,19 +371,21 @@ export async function runGitEquivFuzz(opts = {}) {
 
   try {
     const fileResults = [];
-    for (let i = 0; i < changed.length; i++) {
-      const relFile = changed[i];
-      const { baseSrc, workSrc } = srcCache.get(relFile);
-      const baseAbsPath = path.join(baseSnap.dir, relFile);
-      const workAbsPath = targetSnap ? path.join(targetSnap.dir, relFile) : path.join(repoRoot, relFile);
+    for (const entry of changed) {
+      const { baseSrc, workSrc, basePath } = srcCache.get(entry.targetPath);
+      const baseAbsPath = path.join(baseSnap.dir, basePath);
+      const workAbsPath = targetSnap ? path.join(targetSnap.dir, entry.targetPath) : path.join(repoRoot, entry.targetPath);
       const res = await fuzzFilePair({
-        relFile,
+        relFile: entry.targetPath,
+        baseFileLabel: basePath,
         baseAbsPath,
         workAbsPath,
+        baseCwd: baseSnap.dir,
+        workCwd: targetSnap ? targetSnap.dir : repoRoot,
         baseSrc,
         workSrc,
         seedMap,
-        seed: ((seed + i * 1013904223) >>> 0) || 1,
+        seed,
         opts: { ...opts, runs },
       });
       fileResults.push(res);
@@ -310,6 +398,7 @@ export async function runGitEquivFuzz(opts = {}) {
       targetLabel: targetRef,
       seed,
       runs,
+      options: extractReportOpts({ ...opts, runs }),
       durationMs: Math.round(performance.now() - t0),
       files: fileResults,
       summary: summarizeFiles(fileResults),
